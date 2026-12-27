@@ -108,17 +108,44 @@ const view = new DataView(bytes.buffer);
 for (let got = 0; got < length;) got += fs.readSync(file, bytes, FRONT + got, length - got, null);
 bytes[FRONT - 1] = 10;
 
-// A table with room for the lines still to come: an entry is two words.
-function table(bits) {
-  return new Int32Array(2 << bits);
+// The number of lines, guessed from the last few of them: a small table is faster than a large one.
+function guess() {
+  const from = Math.max(FRONT, FRONT + length - 4096);
+  let ends = 0;
+  for (let k = from; k < FRONT + length; k++) if (bytes[k] === 10) ends++;
+  return ends / (FRONT + length - from) * length;
 }
-let smallBits = 10;
-let largeBits = 10;
-while (smallBits < 20 && 5 << smallBits < length) smallBits++;
-while (largeBits < 19 && 9 << largeBits < length) largeBits++;
-let small = table(smallBits);
-let large = table(largeBits);
+
+// An entry of a table is two words, the second of which (the first, in the table of short lines) is
+// never 0. A wrong guess only costs time: between two parts of the file a table that could fill up
+// is replaced by one of twice the size.
+let smallBits = 4;
+let largeBits = 4;
+const lines = guess();
+while (smallBits < 20 && 1.3 * (1 << smallBits) < lines) smallBits++;
+while (largeBits < 18 && 1.4 * (1 << largeBits) < lines) largeBits++;
+let small = new Int32Array(2 << smallBits);
+let large = new Int32Array(2 << largeBits);
 const state = new Int32Array(4);
+
+function grown(old, bits, short) {
+  const next = new Int32Array(2 << bits);
+  for (let k = 0; k < old.length; k += 2) {
+    const a = old[k];
+    const b = old[k + 1];
+    if ((short ? a : b) === 0) continue;
+    let h = a;
+    if (short) {
+      h = Math.imul(a ^ Math.imul(b, 0x2c1b3c6d), 0x297a2d39);
+      h = Math.imul(h ^ h >>> 15, 0x5bd1e995);
+    }
+    let i = h >>> 32 - bits << 1;
+    while (next[short ? i : i + 1] !== 0) i = i + 2 & next.length - 1;
+    next[i] = a;
+    next[i + 1] = b;
+  }
+  return next;
+}
 
 // Until V8 has compiled run(), a line costs many times what it costs later. So a few made-up lines
 // first take every way through the loop, turns that do nothing bring it to the point of compiling,
@@ -162,14 +189,23 @@ function warmUp() {
   }
   state.fill(0);
 }
-if (length > 65536) warmUp();
-
 let e = FRONT + length - 1;
 let p = e + BEHIND - 1;
 bytes[p] = 10;
 const end = p + 1;
+if (bytes.indexOf(10, FRONT) === e) { // a single line is its own answer
+  bytes.copyWithin(end - length, FRONT, FRONT + length);
+  e = FRONT - 1;
+  p = end - length - 1;
+} else if (length > 65536) {
+  warmUp();
+}
+const CHUNK = 65536;
 while (e >= FRONT) {
-  const stop = Math.max(FRONT - 1, e - 65536);
+  const stop = Math.max(FRONT - 1, e - CHUNK);
+  // A short line takes two bytes or more, a long one nine; one line may reach past the stop.
+  while ((state[2] + (e - stop) / 2 + 1) * 1.2 > 1 << smallBits) small = grown(small, ++smallBits, true);
+  while ((state[3] + (e - stop) / 9 + 2) * 1.2 > 1 << largeBits) large = grown(large, ++largeBits, false);
   run(view, e, p, stop, small, 32 - smallBits, large, 32 - largeBits, state, 0);
   e = state[0];
   p = state[1];
@@ -177,3 +213,4 @@ while (e >= FRONT) {
 
 const to = fs.openSync(output + '/' + name.slice(0, -3) + '.out', 'w');
 for (let done = p + 1; done < end;) done += fs.writeSync(to, bytes, done, end - done);
+process.reallyExit(0); // nothing is left to do or to clean up
