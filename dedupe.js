@@ -99,7 +99,7 @@ const input = process.env.MAKEFUN_INPUT_DIR || '/input';
 const output = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 const name = fs.readdirSync(input).find((entry) => entry.endsWith('.in'));
 const file = fs.openSync(input + '/' + name, 'r');
-const length = fs.fstatSync(file).size;
+const length = fs.fstatSync(file).size | 0; // a small integer, not a double: see run()
 
 const FRONT = 16; // bytes before the text: a line end, and room to read words
 const BEHIND = 32; // bytes behind it: the output stays this far behind the reading
@@ -119,6 +119,50 @@ while (largeBits < 19 && 9 << largeBits < length) largeBits++;
 let small = table(smallBits);
 let large = table(largeBits);
 const state = new Int32Array(4);
+
+// Until V8 has compiled run(), a line costs many times what it costs later. So a few made-up lines
+// first take every way through the loop, turns that do nothing bring it to the point of compiling,
+// and the main thread sleeps while the compiler works. This changes the time, never the answer.
+const LINES = 'k\nab\nxyz\nfour\nab\nseven77\nsixsix\nk\n8letters\nnine char\nfour\nten chars.\n' +
+  'eleven char\n8letters\ntwelve chars\nab\na line of some twenty\nnine char\nxyz\nk\n' +
+  'a line of some twenty\nanother one, longer than that\n\u00e9\u4e0a\nfive5\n\u{1f600}\u4e0a\n';
+const TURNS = 400;
+
+function idleTime(area, a, b, turns) {
+  const from = process.hrtime();
+  run(area, 17, 40, 16, a, 28, b, 28, state, turns);
+  const [seconds, rest] = process.hrtime(from);
+  return seconds * 1e9 + rest;
+}
+
+function warmUp() {
+  const text = Buffer.from(LINES);
+  const area = new DataView(new ArrayBuffer(text.length + 64));
+  const all = new Uint8Array(area.buffer);
+  for (let k = 0; k < 6; k++) {
+    // Small tables, so that lines meet lines of other places.
+    all[15] = 10;
+    all.set(text, 16);
+    all[text.length + 46] = 10;
+    run(area, text.length + 15, text.length + 46, 15, new Int32Array(32), 28, new Int32Array(32), 28, state, 0);
+  }
+  const a = new Int32Array(32);
+  const b = new Int32Array(32);
+  let slow = 1e9;
+  for (let k = 0; k < 40; k++) {
+    const time = idleTime(area, a, b, TURNS);
+    // The call that hands the loop to the compiler takes much longer than the others.
+    if (k > 3 && time > 12 * slow) break;
+    slow = Math.min(slow, time);
+  }
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  for (let k = 0; k < 60; k++) {
+    Atomics.wait(nap, 0, 0, k === 0 ? 1.5 : 0.2);
+    if (idleTime(area, a, b, 2 * TURNS) < slow) break;
+  }
+  state.fill(0);
+}
+if (length > 65536) warmUp();
 
 let e = FRONT + length - 1;
 let p = e + BEHIND - 1;
